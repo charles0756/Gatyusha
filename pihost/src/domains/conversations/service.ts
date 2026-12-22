@@ -1,3 +1,5 @@
+import {conversationDelivery} from '../activity/queue.ts';
+import {ChatReferences,parseReferences} from './references.ts';
 import {extensionAvailable} from '../extensions/availability.ts';
 import {parseFreescopeInput,type FreescopeInput} from '../tasks/freescope.ts';
 import {readEfficiencyOptions} from '../tasks/efficiency-settings.ts';
@@ -46,6 +48,7 @@ export interface OwnedConversationTurn {
 }
 
 export class ConversationsService {
+  updateBusy(): boolean { return this.busy.size > 0 || this.turns.size > 0; }
   private readonly busy = new Set<number>();
   private readonly turns = new Map<number, {abort: AbortController; done: Promise<void>}>();
   /** G13：每会话当前运行的 HostedSession——stop 时真取消（不是假成功） */
@@ -114,6 +117,8 @@ export class ConversationsService {
   }
 
   /** 该会话是否有一轮在跑（busy 集合）——前端 /messages 轮询的 running 位。 */
+  delivery(id:number){return conversationDelivery(this.pool,id);}
+
   isRunning(id: number): boolean {
     return this.busy.has(id);
   }
@@ -235,6 +240,8 @@ export class ConversationsService {
     try{if(requestedPolicy)requestedPolicy=parseFreescopeInput(requestedPolicy as Record<string,unknown>);}catch(e){return {status:400,error:(e as Error).message};}
     const msg = message.trim();
     if (!msg && attachments.length === 0) return { status: 400, error: "消息不能为空" };
+    // Owned report/retest turns keep their explicit source contract.
+    if(!owned)try{parseReferences(msg);}catch(error){return {status:400,error:(error as Error).message};}
     const bound=(await this.agents.get(conv.agent_key))?.llm_profile_id;
     const pinned=bound!=null?Number(bound):conv.llm_profile_id;
     let selected=pinned!=null?(await this.pool.query('SELECT * FROM llm_profiles WHERE id=$1',[pinned])).rows[0]:undefined;
@@ -319,6 +326,8 @@ export class ConversationsService {
         if(owned?.toolNames)customTools=customTools?.filter(t=>owned.toolNames!.includes(t.name));
         const h = await createHostedSession(this.pool, this.config, {
           kind: "chat",
+          contextRole:conv.agent_key,
+          contextSourcePolicy:owned?'owned':undefined,
           policyTaskId:owned?.policyTaskId,
           activity:{conversationId:id,taskId:pentestTaskId,worker:conv.agent_key,userRecorded:true},
           cwd:conversationWorkDir(this.config,id),
@@ -335,7 +344,9 @@ export class ConversationsService {
         const abortSession=()=>void h.session.abort().catch(()=>{});abort.signal.addEventListener('abort',abortSession,{once:true});
         try {
           if (abort.signal.aborted) return;
-          await h.session.prompt(composeAgentMessage(msg,attachments,conversationWorkDir(this.config,id)));
+          const referencedMessage=owned?msg:await new ChatReferences(this.pool).resolve(msg);
+          if(abort.signal.aborted)return;
+          await h.session.prompt(composeAgentMessage(referencedMessage,attachments,conversationWorkDir(this.config,id)));
           if (abort.signal.aborted) return;
           await h.flushEvents();
           if(h.modelFailure)throw new Error(h.modelFailure);

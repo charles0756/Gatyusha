@@ -4,6 +4,8 @@ import { useUILanguage } from "@/lib/i18n/provider";
 
 import * as React from "react";
 import { TASK_SECTION_EVENT, TaskSectionActivity } from "./task-section";
+import { TaskPanelBoundary } from "./task-panel-boundary";
+import "./task-records.css";
 
 const groups = [
   { id: "workbench", get label() { return tr("工作台"); }, sections: [{ id: "workbench", get label() { return tr("工作台"); } }] },
@@ -34,19 +36,19 @@ const groups = [
   },
   {
     id: "records",
-    get label() { return tr("执行记录"); },
+    get label() { return tr("执行追踪"); },
     sections: [
-      { id: "traffic", get label() { return tr("请求流量"); } },
-      { id: "code", get label() { return tr("制品与代码分析"); } },
-      { id: "intercept", get label() { return tr("执行审批"); } },
-      { id: "overview", get label() { return tr("目标与范围"); } },
+      { id: "overview", get label() { return tr("任务简报"); } },
+      { id: "traffic", get label() { return tr("请求记录"); } },
+      { id: "code", get label() { return tr("文件与分析"); } },
+      { id: "intercept", get label() { return tr("操作审核"); } },
     ],
   },
   { id: "report", get label() { return tr("报告"); }, sections: [{ id: "report", get label() { return tr("任务报告"); } }] },
 ];
 const sectionIDs = new Set(groups.flatMap((group) => group.sections.map((section) => section.id)));
 function sectionID(value?: string | null) {
-  if (!value || ["studio", "graph", "sessions", "broadcast"].includes(value)) return "workbench";
+  if (!value || ["studio", "graph", "sessions", "activity", "broadcast"].includes(value)) return "workbench";
   if (value === "modeling") return "assets";
   return sectionIDs.has(value) ? value : "workbench";
 }
@@ -80,7 +82,7 @@ export function TaskViews({
     (value: string, updateURL = true) => {
       const next = sectionID(value);
       setSection(next);
-      setVisited((current) => new Set([...current, next]));
+      setVisited((current) => current.has(next) ? current : new Set([...current, next]));
       if (updateURL) {
         const url = new URL(window.location.href);
         if (url.searchParams.get("id") !== taskId) return;
@@ -172,7 +174,7 @@ export function TaskViews({
             className="task-view-panel"
           >
             {group.sections.length > 1 && (
-              <div className="task-secondary-tabs" role="tablist" aria-label={group.label + tr("视图")} onKeyDown={moveTab}>
+              <div className={"task-secondary-tabs" + (group.id === "records" ? " task-records-navigation" : "")} role="tablist" aria-label={group.label + tr("视图")} onKeyDown={moveTab}>
                 {group.sections.map((item) => (
                   <button
                     key={item.id}
@@ -204,7 +206,11 @@ export function TaskViews({
                 className={"task-content-panel task-panel-" + item.id}
               >
                 {visited.has(item.id) && (
-                  <TaskSectionActivity active={section === item.id}>{panels[item.id]}</TaskSectionActivity>
+                  <TaskSectionActivity active={section === item.id}>
+                    <TaskPanelBoundary key={taskId + ":" + item.id} message={tr("读取失败")}>
+                      {panels[item.id]}
+                    </TaskPanelBoundary>
+                  </TaskSectionActivity>
                 )}
               </section>
             ))}

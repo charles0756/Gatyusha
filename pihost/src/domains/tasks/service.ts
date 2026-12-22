@@ -39,6 +39,9 @@ export interface TaskInput {
   description?: string;
   modeling_targets?:string[];
 }
+export type TaskRequestSource = {kind:'conversation';conversation_id:number;activity_id:number;text:string}
+  | {kind:'inherited';task_id:number;text:string}
+  | {kind:'agent';agent_key:string;text:string};
 
 export class TaskService {
   constructor(
@@ -50,7 +53,7 @@ export class TaskService {
     private readonly deviceLifecycle?:{resumeTask(taskId:number,verifyFresh?:boolean):Promise<void>;lock?(c:PoolClient):Promise<void>;retainTask?(c:PoolClient,id:number):Promise<void>},
   ) {}
 
-  async create(input: TaskInput,client?:PoolClient): Promise<{ ok: true; task: Record<string, unknown> } | { ok: false; status: number; error: string }> {
+  async create(input: TaskInput,client?:PoolClient,requestSource?:TaskRequestSource): Promise<{ ok: true; task: Record<string, unknown> } | { ok: false; status: number; error: string }> {
     if(input.freescope!==undefined&&typeof input.freescope!=='boolean')return {ok:false,status:400,error:'freescope 必须是布尔值'};
     if(input.freescope_options!==undefined){const error=validateFreescopeOptions(input.freescope_options);if(error)return {ok:false,status:400,error};}
     const db=client??this.pool;
@@ -63,6 +66,7 @@ export class TaskService {
       rules.push({kind:rule.kind,pattern:goTrim(String(rule.pattern??'')),action:rule.action||'block',note:rule.note??'',enabled:rule.enabled??false});
     }
     const goal = input.goal ?? "";
+    const originalRequest=requestSource??{kind:'direct',text:[goal,input.description??''].filter(Boolean).join('\n')};
     const rawSources=input.source_task_ids??[];
     if(!Array.isArray(rawSources)||rawSources.length>8)return {ok:false,status:400,error:'关联任务最多选择 8 个'};
     const sourceIDs:number[]=[];
@@ -81,8 +85,8 @@ export class TaskService {
     const hb = Math.max(600, Number(input.plan_heartbeat_seconds) || 600);
     let r;try{r = await db.query(
       `WITH e AS (INSERT INTO explorations(goal,description) VALUES($2,$9) RETURNING id),
-       t AS (INSERT INTO tasks (name, goal, category, queued, plan_heartbeat_seconds, deadline_at, llm_profile_id,active_llm_profile_id, agent_key,description,exploration_id,timeout_seconds,queued_at,parent_ref,modeling_targets,network_mode,network_channel_id,network_version,web_targets,freescope,freescope_options)
-       SELECT $1,$2,$3,$4,$5, NULL, $7,$7, $8,$9,e.id,$6,CASE WHEN $4 THEN now() ELSE NULL END,$13,$15::jsonb,$16,$17,$18,$19::jsonb,$20,$21::jsonb FROM e RETURNING *),
+        t AS (INSERT INTO tasks (name, goal, category, queued, plan_heartbeat_seconds, deadline_at, llm_profile_id,active_llm_profile_id, agent_key,description,exploration_id,timeout_seconds,queued_at,parent_ref,modeling_targets,network_mode,network_channel_id,network_version,web_targets,freescope,freescope_options,original_request)
+        SELECT $1,$2,$3,$4,$5, NULL, $7,$7, $8,$9,e.id,$6,CASE WHEN $4 THEN now() ELSE NULL END,$13,$15::jsonb,$16,$17,$18,$19::jsonb,$20,$21::jsonb,$22::jsonb FROM e RETURNING *),
        chain AS (INSERT INTO task_llm_profiles(task_id,profile_id,position) SELECT t.id,p.id,p.ordinality-1 FROM t CROSS JOIN unnest($10::bigint[]) WITH ORDINALITY p(id,ordinality) RETURNING task_id)
        ,rules AS (INSERT INTO task_intercept_rules(task_id,scope_kind,value,kind,pattern,note,enabled,action)
        SELECT t.id,r.kind,r.pattern,r.kind,r.pattern,r.note,r.enabled,r.action FROM t CROSS JOIN jsonb_to_recordset($11::jsonb) AS r(kind text,pattern text,note text,enabled boolean,action text) RETURNING id)
@@ -97,7 +101,7 @@ export class TaskService {
         initialTaskName(input), goal, input.category ?? "",
         input.queued ?? false, hb, Number(input.timeout_seconds) || 0,
         ids[0]??null, input.agent_key ?? "",
-        input.description ?? '',ids,JSON.stringify(rules),sourceIDs,input.parent_ref??'',input.seed_first_intent===true,JSON.stringify(targets),network.mode,network.channelId,network.version,JSON.stringify(webTargets),input.freescope??false,JSON.stringify(input.freescope_options??{}),
+        input.description ?? '',ids,JSON.stringify(rules),sourceIDs,input.parent_ref??'',input.seed_first_intent===true,JSON.stringify(targets),network.mode,network.channelId,network.version,JSON.stringify(webTargets),input.freescope??false,JSON.stringify(input.freescope_options??{}),JSON.stringify(originalRequest),
       ],
     );
     }catch(error){if((error as {code?:string}).code==='40001')return {ok:false,status:409,error:'网络配置已更新，请重新选择通道后创建任务'};throw error;}
@@ -108,6 +112,23 @@ export class TaskService {
     else await this.audit(Number(task.id), "task_created", { name: task.name,freescope:task.freescope===true });
     if (!input.queued&&!client) this.onLaunch(Number(task.id));
     return { ok: true, task };
+  }
+
+  /** A metadata edit must not enter task execution/control or rewrite its goal. */
+  async rename(id:number,input:unknown):Promise<{ok:boolean;status:number;error?:string}> {
+    if(!Number.isSafeInteger(id)||id<1)return {ok:false,status:400,error:'无效任务编号'};
+    if(typeof input!=='string')return {ok:false,status:400,error:'任务名称必须是字符串'};
+    const name=input.trim();
+    if(!name||name.length>200||name.includes('\0'))return {ok:false,status:400,error:'任务名称须为1至200个字符'};
+    return transaction(this.pool,async c=>{
+      const previous=(await c.query('SELECT name FROM tasks WHERE id=$1 AND deleted_at IS NULL FOR UPDATE',[id])).rows[0];
+      if(!previous)return {ok:false,status:404,error:'任务不存在'};
+      if(previous.name===name)return {ok:true,status:200};
+      await c.query('UPDATE tasks SET name=$2,updated_at=now() WHERE id=$1',[id,name]);
+      await c.query("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('task',$1,'task_renamed',$2)",
+        [String(id),JSON.stringify({previous_name:previous.name,name})]);
+      return {ok:true,status:200};
+    });
   }
 
   async get(id: number): Promise<Record<string, unknown> | null> {

@@ -1,4 +1,5 @@
 "use client";
+import { TaskDeliveryNotice } from "@/components/projection-status";
 import { tr, getUILocale } from "@/lib/i18n/core";
 import { useUILanguage } from "@/lib/i18n/provider";
 
@@ -13,6 +14,7 @@ import {
   FileText,
   LoaderCircle,
   Maximize2,
+  Minimize2,
   Paperclip,
   RefreshCw,
   X,
@@ -34,7 +36,8 @@ import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { teamActivityKey, teamActivityText, teamMemberId, teamMemberName, teamRole, type TeamActivity } from "@/lib/team-workspace";
 import type { Agent, ChatAttachment, Finding, StudioActor, StudioActorState, TaskNode, TaskStudio } from "@/lib/types";
 import { useTeamFeed, useTeamStudio } from "./use-team-feed";
-import { taskScrollBehavior } from "./task-section";
+import { taskScrollBehavior, useTaskSectionActive } from "./task-section";
+import { ViewportLayer } from "./viewport-layer";
 import {teamRecipients,addressedMessage} from '@/lib/team-recipient';
 import "./team-workspace.css";
 
@@ -616,6 +619,7 @@ export function TeamWorkspace({
 
   useUILanguage();
   const taskLayout = layout === "task";
+  const sectionActive = useTaskSectionActive();
   const pathRef = React.useRef<HTMLElement>(null);
   const conversationRef = React.useRef<HTMLElement>(null);
   const { studio, error, agents, refresh } = useTeamStudio(taskId);
@@ -645,6 +649,7 @@ export function TeamWorkspace({
   const [bulletinPage, setBulletinPage] = React.useState(1),
     [bulletinMore, setBulletinMore] = React.useState(false);
   React.useEffect(() => {
+    if (!sectionActive) return;
     let alive = true;
     const read = () =>
       api
@@ -666,7 +671,7 @@ export function TeamWorkspace({
       alive = false;
       clearInterval(timer);
     };
-  }, [taskId]);
+  }, [taskId, sectionActive]);
 
   const [chatPercent, setChatPercent] = React.useState(45);
   const [unread, setUnread] = React.useState(0);
@@ -738,11 +743,15 @@ export function TeamWorkspace({
   React.useEffect(() => {
     if (!graphExpanded) return;
     const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setGraphExpanded(false);
+      if (event.key === "Escape" && !event.defaultPrevented && !document.querySelector('[data-slot="sheet-content"][data-open]')) setGraphExpanded(false);
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
   }, [graphExpanded]);
+  React.useEffect(() => { setGraphExpanded(false); }, [taskId]);
+  React.useEffect(() => {
+    if (!sectionActive) { setGraphExpanded(false); setRecords(null); setMembersOpen(false); }
+  }, [sectionActive]);
   function openRecords(owner = taskId, session?: string) {
     setChatOpen(true);
     setRecords({ owner, session });
@@ -1102,6 +1111,7 @@ export function TeamWorkspace({
           <ArrowDown />
           {tr("有新进展 · 回到最新")}</button>
       )}
+      {sectionActive && <TaskDeliveryNotice key={taskId} task={taskId} />}
       <TeamComposer
         taskId={taskId}
         selected={selectedMember}
@@ -1133,7 +1143,7 @@ export function TeamWorkspace({
           }}
           aria-label={graphExpanded ? tr("恢复同屏布局") : tr("放大路径图")}
         >
-          <Maximize2 />
+          {graphExpanded ? <Minimize2 /> : <Maximize2 />}
         </button>
       </div>
       <div className="team-path">
@@ -1230,7 +1240,9 @@ export function TeamWorkspace({
               className={"integrated-body" + (chatOpen ? " has-chat" : "") + (chatWide ? " chat-reading" : "")}
               style={{ "--dock-width": dockWidth + "px" } as React.CSSProperties}
             >
-              {path}
+              <ViewportLayer expanded={sectionActive && graphExpanded} layerClassName="gatyusha-app-layout team-room team-task-workspace is-graph-expanded">
+                {path}
+              </ViewportLayer>
               <div
                 className="integrated-resize"
                 role="separator"
@@ -1283,7 +1295,7 @@ export function TeamWorkspace({
         )}
       </div>
       <Sheet
-        open={!!records}
+        open={sectionActive && !!records}
         onOpenChange={(open) => {
           if (!open) setRecords(null);
         }}

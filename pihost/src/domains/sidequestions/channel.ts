@@ -21,6 +21,7 @@ export async function createSideChannel(pool: Pool, config: PihostConfig, snapsh
   const provider = snapshot.model.profile_id > 0 ? `profile-${snapshot.model.profile_id}` : undefined;
   const h = await createHostedSession(pool, config, {
     kind: "btw",
+    contextRole:'btw',contextStage:'question',contextSourcePolicy:'snapshot',
     taskId:snapshot.parent.taskId,
     businessId: `btw-${snapshot.parent.conversationId ?? snapshot.parent.taskId}-${Date.now()}`,
     systemPrompt: snapshot.request.systemPrompt ?? "",
@@ -38,7 +39,7 @@ export async function createSideChannel(pool: Pool, config: PihostConfig, snapsh
     }
   }
   return Object.assign(
-    async (req: Req, signal: AbortSignal): Promise<{ text: string; usage: SideUsage; toolUse: boolean; stopReason: string }> => {
+    (req: Req, signal: AbortSignal): Promise<{ text: string; usage: SideUsage; toolUse: boolean; stopReason: string }> => h.runOperation('side_answer',async()=>{
       const stream = native(model, { systemPrompt: req.systemPrompt, messages: req.messages, tools: req.tools }, { signal, maxRetries: 0 });
       for await (const _ev of stream) { void _ev; /* 事件累积以 result 为准（与原 Answer 等价：文本/工具/用量均在终态消息） */ }
       const result = (await stream.result()) as unknown as {
@@ -63,7 +64,7 @@ export async function createSideChannel(pool: Pool, config: PihostConfig, snapsh
         toolUse,
         stopReason: result.stopReason ?? "stop",
       };
-    },
+    }),
     { dispose: () => h.dispose() },
   );
 }

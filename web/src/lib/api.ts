@@ -5,12 +5,13 @@ import type { AgentCreateInput } from "@/lib/types";
 import {auth} from "@/lib/auth";
 import {tr,getUILocale} from "@/lib/i18n/core";
 import type {DashboardUsage,MeterFilters,UsageCallPage} from "@/lib/types";
+import type {TaskProgress} from "@/lib/types";
 // Real backend client. /api/* is proxied to the Go backend (next.config rewrites).
 // Returns the domain types in lib/types.ts. Shapes match the backend handlers;
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
-import type { ChatMention } from "@/lib/chat-mentions";
+import { parseMentionPage } from "@/lib/chat-mentions";
 import type {BusinessModel,BusinessModelDetail,ModelVersion} from "@/lib/business-models";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
@@ -258,7 +259,10 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
   return query.toString();
 }
 
+export type Delivery = {state:"syncing"|"reply"|"delayed"|null;preview?:string};
 export const api = {
+  taskDelivery:(task:string)=>get<Delivery>(`/exploration/activity/delivery?task=${encodeURIComponent(task)}`),
+  projectionStatus:()=>get<{pending:number;oldest_seconds:number|null;blocked_runs:number;gaps:number;reconciling:boolean;timeouts:number;retries:number;processed_per_second:number;last_success:string|null}>("/activity/projection/status"),
   taskOrchestration:(id:string)=>get<OrchestrationState>('/tasks/'+id+'/orchestration'),
   findingVerification:(id:string)=>get<FindingVerification>('/exploration/findings/'+id+'/verification'),
   findingAlerts: (cursor?:string, signal?:AbortSignal) => http<{cursor:string;items:import('@/lib/finding-alerts').FindingNotice[];more:boolean;reset:boolean}>(`/alerts/findings${cursor?'?cursor='+encodeURIComponent(cursor):''}`,{signal,cache:'no-store'}),
@@ -951,10 +955,13 @@ export const api = {
     return r.text();
   },
   chatMentions: (kind: string, query: string, signal?: AbortSignal, cursor = "") =>
-    http<{ items: ChatMention[]; next_cursor?: string }>(
+    http<unknown>(
       `/chat/mentions?${new URLSearchParams({ kind, q: query, cursor })}`,
       { signal },
-    ),
+    ).then(page => parseMentionPage(page, kind)).catch((error: unknown) => {
+      if (error instanceof SyntaxError) throw new Error(tr("引用搜索响应格式异常，请重试"));
+      throw error;
+    }),
   chat: (message: string, task?: string, attachments?: ChatAttachment[], seg?: number,recipient_role?:string) =>
     post<{ reply: string; mode: string }>(`/chat${tq(task)}`, { message, attachments, seg,recipient_role }),
   chatStatus: (taskId: string) => get<{ running: boolean }>(`/tasks/${taskId}/chat/status`),
@@ -1099,17 +1106,17 @@ export const api = {
     post<{ items: { id: number; ok: boolean; error?: string }[] }>("/conversations/delete/batch", { ids }),
   // Incremental tail: steps after `since` (id ASC) — live poll + post-send fetch.
   conversationMessages: (id: number, since = 0) =>
-    get<{ items: Activity[]; cursor: number; running: boolean }>(`/conversations/${id}/messages?since=${since}`).then(
-      (r) => ({ items: arr(r.items), cursor: r.cursor ?? 0, running: !!r.running }),
+    get<{ items: Activity[]; cursor: number; running: boolean; delivery?:Delivery|null }>(`/conversations/${id}/messages?since=${since}`).then(
+      (r) => ({ items: arr(r.items), cursor: r.cursor ?? 0, running: !!r.running, delivery:r.delivery??null }),
     ),
   // Reverse pagination: the latest `limit` steps (before=0) or the page of older
   // steps ending before id `before`. hasMore = still-older steps exist.
   conversationHistory: (id: number, before = 0, limit = 200) => {
     const q = new URLSearchParams({ limit: String(limit) });
     if (before > 0) q.set("before", String(before));
-    return get<{ items: Activity[]; cursor: number; running: boolean; hasMore: boolean }>(
+    return get<{ items: Activity[]; cursor: number; running: boolean; delivery?:Delivery|null; hasMore: boolean }>(
       `/conversations/${id}/messages?${q.toString()}`,
-    ).then((r) => ({ items: arr(r.items), cursor: r.cursor ?? 0, running: !!r.running, hasMore: !!r.hasMore }));
+    ).then((r) => ({ items: arr(r.items), cursor: r.cursor ?? 0, running: !!r.running, delivery:r.delivery??null, hasMore: !!r.hasMore }));
   },
   conversationMsgDetail: (id: number, seq: number) =>
     get<{ detail: string }>(`/conversations/${id}/messages/${seq}`).then((r) => r.detail ?? ""),
@@ -1383,6 +1390,8 @@ export const api = {
   // per-agent 绑定 / 轮询 / 中断消耗都覆盖）。
   tokensByModel: (task: string) =>
     get<{ models: ModelTokenStat[] }>(`/llm/records/by-model?task=${encodeURIComponent(task)}`),
+  taskProgress: (task: string, window: "all" | "30m" = "all", signal?: AbortSignal) =>
+    http<TaskProgress>(`/tasks/${encodeURIComponent(task)}/progress?window=${window}`, { signal, cache: "no-store" }),
 
   // ---- 一键更新 ----
   // 检查以后端为准：下载是后端做的，浏览器能连 GitHub 而服务器连不上的情况很常见

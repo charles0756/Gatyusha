@@ -1,5 +1,6 @@
 import {taskWorkDir,artifactSpec} from '../workspace/layout.ts';
 import {composeAgentMessage,type ChatAttachment} from '../workspace/attachments.ts';
+import {ChatReferences,parseReferences} from '../conversations/references.ts';
 /**
  * F02 任务主 Agent 聊天链：
  * - POST /api/chat?task=<id> → 202 异步执行（同 conversation 但绑任务）
@@ -14,6 +15,7 @@ import {ActivityService} from "../activity/service.ts";
 import type { AgentsService } from "../agents/service.ts";
 
 export class TaskChatService {
+  updateBusy(): boolean { return this.busy.size > 0 || this.turns.size > 0; }
   /** G13：分段忙位——main_seg 隔离（默认段 1） */
   private readonly busy = new Set<string>();
   private readonly turns = new Map<string, {abort: AbortController; done: Promise<void>; session?: import("@earendil-works/pi-coding-agent").AgentSession}>();
@@ -50,6 +52,7 @@ export class TaskChatService {
     if(role==='mainagent'&&owner&&this.conversationRuntime){if(seg&&seg>0)return {status:409,error:'独立渗透任务沿用原会话，请在原会话新建上下文'};return this.conversationRuntime.send(Number(owner.id),message,attachments);}
     const msg = message.trim();
     if (!msg&&attachments.length===0) return { status: 400, error: "消息不能为空" };
+    try{parseReferences(msg);}catch(error){return {status:400,error:(error as Error).message};}
     // G13：main_seg 真分段——忙位与 Pi 会话 businessId 均按段隔离
     const mainSeg=seg!==undefined&&seg>=0?seg:await new ActivityService(this.pool).currentMain(taskId);
     if(this.engine?.isDeleting(taskId))return {status:409,error:'任务正在删除，无法发送新消息'};
@@ -73,6 +76,7 @@ export class TaskChatService {
         const spec = await this.agents.resolveSessionSpec(role,{Goal:task.goal??"",DataDir:this.config.dataDir});
         const h = await createHostedSession(this.pool, this.config, {
           kind: "mainagent",
+          contextRole:role,
           cwd:taskWorkDir(this.config,taskId),
           activity:{taskId,worker:role,mainSeg,userRecorded:true},
           reviewBackground:{source:'user_message',text:message},
@@ -87,7 +91,9 @@ export class TaskChatService {
         turn.session = h.session;
         try {
           if (abort.signal.aborted || this.engine?.isDeleting(taskId)) return;
-          await h.session.prompt(composeAgentMessage(message,attachments,taskWorkDir(this.config,taskId)));
+          const referencedMessage=await new ChatReferences(this.pool).resolve(message,{taskId});
+          if(abort.signal.aborted||this.engine?.isDeleting(taskId))return;
+          await h.session.prompt(composeAgentMessage(referencedMessage,attachments,taskWorkDir(this.config,taskId)));
           await h.flushEvents();
           if(h.modelFailure&&!abort.signal.aborted)throw new Error(h.modelFailure);
         } finally {
