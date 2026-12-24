@@ -2,7 +2,7 @@
   <img src="web/public/brand/logo-source.png" alt="Gatyusha" width="420" />
 </p>
 
-<h1 align="center">Gatyusha</h1>
+<h1 align="center">Gatyusha 喀秋莎</h1>
 
 <p align="center"><strong>面向复杂业务系统的安全推理验证系统</strong></p>
 <p align="center">从研究目标出发，随证据调整探索，将验证过程沉淀为可复核的结论。</p>
